@@ -1,221 +1,181 @@
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 #include <iostream>
 #include <fstream>
-#include <sstream>
 #include <vector>
 #include <string>
 #include <cmath>
 #include <algorithm>
+#include <numeric>
 #include <random>
+#include <iomanip>
 
-#include "Matrix.hpp"
-#include "Dense.hpp"
-#include "Activation.hpp"
-#include "Loss.hpp"
-#include "Optimizer.hpp"
+#include "Lib_C++/Matrix.hpp"
+#include "Lib_C++/Dense.hpp"
+#include "Lib_C++/Convolution.hpp"
+#include "Lib_C++/Activation.hpp"
+#include "Lib_C++/Loss.hpp"
+#include "Lib_C++/Optimizer.hpp"
+#include "Lib_C++/Accuracy.hpp"
+#include "Lib_C++/Model.hpp"
 
-void loadDataset(const std::string& filename, Matrix& X, std::vector<int>& y_true) {
-    std::ifstream file(filename);
-    if (!file.is_open()) {
-        std::cerr << "Error: Could not open file " << filename << std::endl;
-        exit(1);
+void loadBinaryFloat32(const std::string& path, std::vector<float>& buf, size_t count) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        std::cerr << "[Lib_C++] Không thể mở file dữ liệu: " << path << std::endl;
+        std::exit(1);
     }
-
-    std::string line;
-    std::vector<double> x_data;
-    size_t rows = 0;
-
-    while (std::getline(file, line)) {
-        std::stringstream ss(line);
-        std::string val;
-        double x1, x2;
-        int label;
-        
-        if (std::getline(ss, val, ',')) x1 = std::stod(val);
-        if (std::getline(ss, val, ',')) x2 = std::stod(val);
-        if (std::getline(ss, val, ',')) label = std::stoi(val);
-
-        x_data.push_back(x1);
-        x_data.push_back(x2);
-        y_true.push_back(label);
-        rows++;
-    }
-
-    X = Matrix(rows, 2);
-    size_t idx = 0;
-    for (size_t i = 0; i < rows; ++i) {
-        for (int j = 0; j < 2; ++j) {
-            X.data[i * 2 + j] = x_data[idx++];
-        }
-    }
+    buf.resize(count);
+    f.read(reinterpret_cast<char*>(buf.data()), count * sizeof(float));
 }
 
 int main(int argc, char* argv[]) {
-    // Nhận tên file model từ tham số dòng lệnh (Python truyền sang), nếu không có dùng mặc định
-    std::string model_filename = "Spiral_10_10_2026.parms";
-    if (argc > 1) {
-        model_filename = argv[1];
+#ifdef _WIN32
+    SetConsoleOutputCP(65001);
+#endif
+    if (argc < 5) {
+        std::cerr << "Usage: train_model <num_train> <num_val> <num_classes> <epochs>" << std::endl;
+        return 1;
     }
 
-    Matrix X_full;
-    std::vector<int> y_full;
-    loadDataset("spiral_data.csv", X_full, y_full);
+    size_t num_train = std::stoull(argv[1]);
+    size_t num_val   = std::stoull(argv[2]);
+    int num_classes  = std::stoi(argv[3]);
+    int epochs       = std::stoi(argv[4]);
 
-    Dense dense1(2, 32);
-    Activation_ReLU activation1;
-    Dense dense2(32, 32);
-    Activation_ReLU activation2;
-    Dense dense3(32, 3);
-    Activation_Softmax_Loss_CategoricalCrossEntropy loss_softmax;
+    const int channels = 3;
+    const int height   = 128;
+    const int width    = 128;
+    const int grid_S   = 8;
+    const int cout_det = 5 + num_classes;
 
-    // Khởi tạo Optimizer_Adam với các tham số học tập chuẩn
-    Optimizer_Adam optimizer(0.05, 5e-4, 1e-7, 0.9, 0.99); 
+    const size_t img_size = static_cast<size_t>(channels) * height * width;
+    const size_t tgt_size = static_cast<size_t>(grid_S) * grid_S * cout_det;
 
-    const int epochs = 10000;
-    size_t total_samples = y_full.size();
-    size_t batch_size = 128;
-    
-    std::vector<size_t> indices(total_samples);
-    for(size_t i = 0; i < total_samples; ++i) indices[i] = i;
-    std::random_device rd;
-    std::mt19937 g(rd());
+    std::vector<float> X_train, Y_train, X_val, Y_val;
+    std::cout << "[Lib_C++] Đang nạp dữ liệu nhị phân Detection..." << std::endl;
+    loadBinaryFloat32("X_train_det.bin", X_train, num_train * img_size);
+    loadBinaryFloat32("Y_train_det.bin", Y_train, num_train * tgt_size);
+    loadBinaryFloat32("X_val_det.bin",   X_val,   num_val * img_size);
+    loadBinaryFloat32("Y_val_det.bin",   Y_val,   num_val * tgt_size);
 
-    struct LogEntry {
-        int epoch;
-        double loss;
-        double accuracy;
-    };
-    std::vector<LogEntry> logs;
+    bool use_gpu = false;
+#if defined(USE_CUDA) && defined(__CUDACC__)
+    use_gpu = true;
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    std::cout << "[Lib_C++ CUDA] GPU: " << prop.name
+              << " (VRAM: " << prop.totalGlobalMem / (1024 * 1024) << " MB)" << std::endl;
+#else
+    std::cout << "[Lib_C++ CPU] Đang chạy chế độ CPU." << std::endl;
+#endif
 
-    std::cout << "[C++] Starting high-speed training loop with Adam Optimizer..." << std::endl;
+    // Khởi tạo mô hình, hàm mất mát YOLO và bộ tối ưu Adam từ Lib_C++
+    Model model(num_classes, use_gpu, 42);
+    Loss_YOLODetection criterion(grid_S, num_classes, 5.0f, 0.5f);
+    Optimizer_Adam optimizer(0.0005, 1e-3, 1e-7, 0.9, 0.999);
 
-    // --- HIGH-SPEED TRAINING LOOP ---
-    for (int epoch = 0; epoch <= epochs; epoch++) {
-        std::shuffle(indices.begin(), indices.end(), g);
-        size_t num_batches = (total_samples + batch_size - 1) / batch_size;
+    const size_t batch_size = 32;
+    const int patience = 25;
 
-        optimizer.pre_update_params();
+    std::vector<float> batch_x(batch_size * img_size);
+    std::vector<float> batch_y(batch_size * tgt_size);
+    Tensor4D X_batch_tensor;
 
-        for (size_t b = 0; b < num_batches; ++b) {
-            size_t start_idx = b * batch_size;
-            size_t current_batch_size = std::min(batch_size, total_samples - start_idx);
+    std::vector<size_t> order(num_train);
+    std::iota(order.begin(), order.end(), 0);
+    std::mt19937 rng(42);
 
-            Matrix X_batch(current_batch_size, 2);
-            std::vector<int> y_batch(current_batch_size);
+    std::cout << "\n=== BẮT ĐẦU HUẤN LUYỆN FLOWER DETECTION (Lib_C++ CORE) ===\n\n";
 
-            for (size_t i = 0; i < current_batch_size; ++i) {
-                size_t orig_idx = indices[start_idx + i];
-                X_batch.at(i, 0) = X_full.at(orig_idx, 0);
-                X_batch.at(i, 1) = X_full.at(orig_idx, 1);
-                y_batch[i] = y_full[orig_idx];
+    double best_val_loss = 1e18;
+    int wait = 0;
+
+    for (int epoch = 1; epoch <= epochs; ++epoch) {
+        std::shuffle(order.begin(), order.end(), rng);
+        double train_loss_sum = 0.0;
+        long long tr_tp = 0, tr_fp = 0, tr_fn = 0;
+
+        for (size_t start = 0; start < num_train; start += batch_size) {
+            size_t cur_B = std::min(batch_size, num_train - start);
+
+            for (size_t i = 0; i < cur_B; ++i) {
+                size_t idx = order[start + i];
+                std::copy_n(X_train.data() + idx * img_size, img_size, batch_x.data() + i * img_size);
+                std::copy_n(Y_train.data() + idx * tgt_size, tgt_size, batch_y.data() + i * tgt_size);
             }
 
-            // Forward
-            dense1.forward(X_batch);
-            activation1.forward(dense1.output);
-            dense2.forward(activation1.output);
-            activation2.forward(dense2.output);
-            dense3.forward(activation2.output);
-            
-            loss_softmax.forward(dense3.output, y_batch);
+            X_batch_tensor.load_batch_from_host(
+                batch_x.data(), static_cast<int>(cur_B), channels, height, width, use_gpu
+            );
 
-            // Backward & Optimize
-            loss_softmax.backward(loss_softmax.output, y_batch);
-            dense3.backward(loss_softmax.dinputs);
-            activation2.backward(dense3.dinputs);
-            dense2.backward(activation2.dinputs);
-            activation1.backward(dense2.dinputs);
-            dense1.backward(activation1.dinputs);
+            // 1. Forward pass qua toàn bộ mạng trong Model.hpp
+            const Tensor4D& logits = model.forward(X_batch_tensor, true);
 
-            optimizer.update_params(dense1);
-            optimizer.update_params(dense2);
-            optimizer.update_params(dense3);
+            // 2. Tính YOLO Loss + Gradient trong Loss.hpp
+            double batch_loss = criterion.forward_backward(logits, batch_y.data(), true, use_gpu);
+            train_loss_sum += batch_loss;
+            tr_tp += criterion.last_tp;
+            tr_fp += criterion.last_fp;
+            tr_fn += criterion.last_fn;
+
+            // 3. Backward pass qua toàn bộ mạng
+            model.backward(criterion.dinputs);
+
+            // 4. Cập nhật trọng số Conv + BatchNorm bằng Optimizer_Adam
+            model.update(optimizer);
         }
 
-        optimizer.post_update_params();
+        // Đánh giá trên tập Validation
+        double val_loss_sum = 0.0;
+        long long va_tp = 0, va_fp = 0, va_fn = 0;
 
-        // Save metrics internally every 10 epochs
-        if (epoch % 10 == 0 || epoch == epochs) {
-            dense1.forward(X_full);
-            activation1.forward(dense1.output);
-            dense2.forward(activation1.output);
-            activation2.forward(dense2.output);
-            dense3.forward(activation2.output);
-            
-            double total_loss = loss_softmax.forward(dense3.output, y_full);
-            Matrix& preds = loss_softmax.output;
-            int correct = 0;
-            for (size_t i = 0; i < total_samples; i++) {
-                int pred_cls = 0;
-                double max_p = preds.at(i, 0);
-                for (int j = 1; j < preds.cols; j++) {
-                    if (preds.at(i, j) > max_p) {
-                        max_p = preds.at(i, j);
-                        pred_cls = j;
-                    }
-                }
-                if (pred_cls == y_full[i]) correct++;
-            }
-            double accuracy = static_cast<double>(correct) / total_samples;
-            logs.push_back({epoch, total_loss, accuracy});
+        for (size_t start = 0; start < num_val; start += batch_size) {
+            size_t cur_B = std::min(batch_size, num_val - start);
+            X_batch_tensor.load_batch_from_host(
+                X_val.data() + start * img_size, static_cast<int>(cur_B), channels, height, width, use_gpu
+            );
+
+            const Tensor4D& val_logits = model.forward(X_batch_tensor, false);
+            double v_loss = criterion.forward_backward(
+                val_logits, Y_val.data() + start * tgt_size, false, use_gpu
+            );
+            val_loss_sum += v_loss;
+            va_tp += criterion.last_tp;
+            va_fp += criterion.last_fp;
+            va_fn += criterion.last_fn;
+        }
+
+        double tr_loss = train_loss_sum / static_cast<double>(num_train);
+        double va_loss = val_loss_sum / static_cast<double>(num_val);
+        double tr_f1 = (2.0 * tr_tp) / std::max(2.0 * tr_tp + tr_fp + tr_fn, 1.0);
+        double va_f1 = (2.0 * va_tp) / std::max(2.0 * va_tp + va_fp + va_fn, 1.0);
+
+        std::string mark = "";
+        if (va_loss < best_val_loss) {
+            best_val_loss = va_loss;
+            wait = 0;
+            model.save_weights("Flower_Detection_Model_GPU.bin");
+            mark = " [Best Saved]";
+        } else {
+            ++wait;
+        }
+
+        std::cout << "Epoch " << std::setw(3) << epoch << "/" << epochs
+                  << " - loss: " << std::fixed << std::setprecision(4) << tr_loss
+                  << " - f1: " << tr_f1
+                  << " - val_loss: " << va_loss
+                  << " - val_f1: " << va_f1 << mark << std::endl;
+
+        if (wait >= patience) {
+            std::cout << "[Early Stopping] Không cải thiện val_loss sau " << patience << " epoch." << std::endl;
+            break;
         }
     }
 
-    // --- EXPORT METRICS TO CSV ---
-    std::ofstream metrics_file("training_metrics.csv");
-    metrics_file << "epoch,loss,accuracy\n";
-    for (const auto& log : logs) {
-        metrics_file << log.epoch << "," << log.loss << "," << log.accuracy << "\n";
-    }
-    metrics_file.close();
-
-    // --- EXPORT PREDICTIONS VIA BINARY ---
-    dense1.forward(X_full);
-    activation1.forward(dense1.output);
-    dense2.forward(activation1.output);
-    activation2.forward(dense2.output);
-    dense3.forward(activation2.output);
-
-    std::vector<int> final_predictions(total_samples);
-    Matrix& final_preds = loss_softmax.output;
-    for (size_t i = 0; i < total_samples; i++) {
-        int predicted_class = 0;
-        double max_prob = final_preds.at(i, 0);
-        for (int j = 1; j < final_preds.cols; j++) {
-            double val = final_preds.at(i, j);
-            if (val > max_prob) {
-                max_prob = val;
-                predicted_class = j;
-            }
-        }
-        final_predictions[i] = predicted_class;
-    }
-
-    std::ofstream preds_file("predictions.bin", std::ios::binary);
-    preds_file.write(reinterpret_cast<const char*>(final_predictions.data()), total_samples * sizeof(int));
-    preds_file.close();
-
-    // --- LƯU TRỌNG SỐ MÔ HÌNH RA FILE ĐỘNG ---
-    std::ofstream param_file(model_filename, std::ios::binary);
-    if (param_file.is_open()) {
-        std::vector<Dense*> trainable_layers = { &dense1, &dense2, &dense3 };
-        size_t num_layers = trainable_layers.size();
-        param_file.write(reinterpret_cast<const char*>(&num_layers), sizeof(num_layers));
-        
-        for (auto l : trainable_layers) {
-            int rw = l->weights.rows, cw = l->weights.cols;
-            param_file.write(reinterpret_cast<const char*>(&rw), sizeof(rw));
-            param_file.write(reinterpret_cast<const char*>(&cw), sizeof(cw));
-            param_file.write(reinterpret_cast<const char*>(l->weights.data.data()), rw * cw * sizeof(double));
-
-            int rb = l->biases.rows, cb = l->biases.cols;
-            param_file.write(reinterpret_cast<const char*>(&rb), sizeof(rb));
-            param_file.write(reinterpret_cast<const char*>(&cb), sizeof(cb));
-            param_file.write(reinterpret_cast<const char*>(l->biases.data.data()), rb * cb * sizeof(double));
-        }
-        param_file.close();
-        std::cout << "[C++] Model parameters saved successfully to " << model_filename << std::endl;
-    }
-
-    std::cout << "[C++] Training with Adam complete. Results exported successfully." << std::endl;
+    std::cout << "\n[Lib_C++] Hoàn tất! Trọng số tốt nhất đã lưu tại: Flower_Detection_Model_GPU.bin" << std::endl;
     return 0;
 }

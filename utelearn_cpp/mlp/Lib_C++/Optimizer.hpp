@@ -1,12 +1,66 @@
 #pragma once
 #include "Matrix.hpp"
 #include "Dense.hpp"
+#include "Convolution.hpp"
 #include <unordered_map>
+#include <vector>
 #include <cmath>
 
-////////////////////////////////////////////////////////////////////////////////##
-/////////////////////////////////////// SGD ######################################
-////////////////////////////////////////////////////////////////////////////////##
+#if defined(USE_CUDA) && defined(__CUDACC__)
+__global__ void k_adam_update_fp32(float* p, const float* g, float* m, float* v,
+                                   int n, float lr, float b1, float b2,
+                                   float b1_t, float b2_t, float eps) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gi = g[i];
+    float mi = b1 * m[i] + (1.0f - b1) * gi;
+    float vi = b2 * v[i] + (1.0f - b2) * gi * gi;
+    m[i] = mi;
+    v[i] = vi;
+    float m_hat = mi / (1.0f - b1_t);
+    float v_hat = vi / (1.0f - b2_t);
+    p[i] -= lr * m_hat / (sqrtf(v_hat) + eps);
+}
+#endif
+
+struct AdamBufferFP32 {
+    int size = 0;
+    std::vector<float> h_m;
+    std::vector<float> h_v;
+#ifdef USE_CUDA
+    float* d_m = nullptr;
+    float* d_v = nullptr;
+#endif
+
+    void ensure(int n, bool use_gpu) {
+        if (size == n) return;
+        size = n;
+#ifdef USE_CUDA
+        if (use_gpu) {
+            if (d_m) cudaFree(d_m);
+            if (d_v) cudaFree(d_v);
+            CUDA_CHECK(cudaMalloc(&d_m, n * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_v, n * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_m, 0, n * sizeof(float)));
+            CUDA_CHECK(cudaMemset(d_v, 0, n * sizeof(float)));
+            return;
+        }
+#endif
+        h_m.assign(n, 0.0f);
+        h_v.assign(n, 0.0f);
+    }
+
+    ~AdamBufferFP32() {
+#ifdef USE_CUDA
+        if (d_m) cudaFree(d_m);
+        if (d_v) cudaFree(d_v);
+#endif
+    }
+};
+
+////////////////////////////////////////////////////////////////////////////////
+/////////////////////////////////////// SGD ////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
 
 class Optimizer_SGD {
 public:
@@ -82,9 +136,9 @@ public:
     }
 };
 
-////////////////////////////////////////////////////////////////////////////////##
-///////////////////////////////////// RMSProp ####################################
-////////////////////////////////////////////////////////////////////////////////##
+////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////// RMSProp //////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
 
 class Optimizer_RMSProp {
 public:
@@ -135,9 +189,9 @@ public:
     }
 };
 
-////////////////////////////////////////////////////////////////////////////////##
-///////////////////////////////// ADAM ###########################################
-////////////////////////////////////////////////////////////////////////////////##
+////////////////////////////////////////////////////////////////////////////////
+///////////////////////////////////// ADAM /////////////////////////////////////
+////////////////////////////////////////////////////////////////////////////////
 
 class Optimizer_Adam {
 public:
@@ -148,17 +202,22 @@ public:
     double beta1;
     double beta2;
     int step;
+
     std::unordered_map<const Dense*, Matrix> weights_momentum;
     std::unordered_map<const Dense*, Matrix> weights_cache;
     std::unordered_map<const Dense*, Matrix> biases_momentum;
     std::unordered_map<const Dense*, Matrix> biases_cache;
 
-    Optimizer_Adam(double lr = 0.1, double dec = 5e-3, double eps = 1e-7, double b1 = 0.9, double b2 = 0.9)
+    std::unordered_map<const void*, AdamBufferFP32> fp32_states;
+
+    Optimizer_Adam(double lr = 0.0005, double dec = 1e-3, double eps = 1e-7, double b1 = 0.9, double b2 = 0.999)
         : learning_rate(lr), current_learning_rate(lr), decay(dec), epsilon(eps), beta1(b1), beta2(b2), step(0) {}
 
     void pre_update_params() {
         if (decay > 0.0) {
             current_learning_rate = learning_rate * (1.0 / (1.0 + decay * step));
+        } else {
+            current_learning_rate = learning_rate;
         }
     }
 
@@ -201,6 +260,66 @@ public:
 
         mapWeights.array() -= current_learning_rate * weights_momentum_corrected.array() / (weights_cache_corrected.array().sqrt() + epsilon);
         mapBiases.array() -= current_learning_rate * biases_momentum_corrected.array() / (biases_cache_corrected.array().sqrt() + epsilon);
+    }
+
+    void step_fp32_buffer(const void* key, float* h_p, const float* h_g,
+                          float* d_p, const float* d_g, int n, bool use_gpu) {
+        AdamBufferFP32& st = fp32_states[key];
+        st.ensure(n, use_gpu);
+        float lr = static_cast<float>(current_learning_rate);
+        float b1 = static_cast<float>(beta1);
+        float b2 = static_cast<float>(beta2);
+        float eps = static_cast<float>(epsilon);
+        float b1_t = std::pow(b1, static_cast<float>(step + 1));
+        float b2_t = std::pow(b2, static_cast<float>(step + 1));
+
+#if defined(USE_CUDA) && defined(__CUDACC__)
+        if (use_gpu) {
+            k_adam_update_fp32<<<cuda_grid_size(n), 256>>>(
+                d_p, d_g, st.d_m, st.d_v, n, lr, b1, b2, b1_t, b2_t, eps
+            );
+            return;
+        }
+#endif
+        for (int i = 0; i < n; ++i) {
+            float gi = h_g[i];
+            st.h_m[i] = b1 * st.h_m[i] + (1.0f - b1) * gi;
+            st.h_v[i] = b2 * st.h_v[i] + (1.0f - b2) * gi * gi;
+            float m_hat = st.h_m[i] / (1.0f - b1_t);
+            float v_hat = st.h_v[i] / (1.0f - b2_t);
+            h_p[i] -= lr * m_hat / (std::sqrt(v_hat) + eps);
+        }
+    }
+
+    void update_params(Layer_Convolution& layer, bool use_gpu = false) {
+        int w_n = static_cast<int>(layer.weights.numel());
+        int b_n = static_cast<int>(layer.biases.size());
+#ifdef USE_CUDA
+        step_fp32_buffer(&layer.weights, layer.weights.data.data(), layer.dweights.data.data(),
+                         layer.d_weights, layer.d_dweights, w_n, use_gpu);
+        step_fp32_buffer(&layer.biases, layer.biases.data(), layer.dbiases.data(),
+                         layer.d_biases, layer.d_dbiases, b_n, use_gpu);
+#else
+        step_fp32_buffer(&layer.weights, layer.weights.data.data(), layer.dweights.data.data(),
+                         nullptr, nullptr, w_n, false);
+        step_fp32_buffer(&layer.biases, layer.biases.data(), layer.dbiases.data(),
+                         nullptr, nullptr, b_n, false);
+#endif
+    }
+
+    void update_params(Layer_BatchNormalization4D& layer, bool use_gpu = false) {
+        int c_n = layer.channels;
+#ifdef USE_CUDA
+        step_fp32_buffer(&layer.weights, layer.weights.data(), layer.dweights.data(),
+                         layer.d_weights, layer.d_dweights, c_n, use_gpu);
+        step_fp32_buffer(&layer.biases, layer.biases.data(), layer.dbiases.data(),
+                         layer.d_biases, layer.d_dbiases, c_n, use_gpu);
+#else
+        step_fp32_buffer(&layer.weights, layer.weights.data(), layer.dweights.data(),
+                         nullptr, nullptr, c_n, false);
+        step_fp32_buffer(&layer.biases, layer.biases.data(), layer.dbiases.data(),
+                         nullptr, nullptr, c_n, false);
+#endif
     }
 
     void post_update_params() {
