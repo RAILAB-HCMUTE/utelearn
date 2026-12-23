@@ -222,3 +222,14 @@ __marimo__/
 AccountPiPY.txt
 AccountGithub.txt
 .vscode/
+
+# utelearn_cpp build & output files
+*.exe
+*.obj
+*.o
+*.lib
+*.exp
+*.bin
+*.parms
+training_metrics.csv
+Eigen/
