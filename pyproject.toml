@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "utelearn"
+version = "12.03.2026"
+description = "A custom machine learning library built for educational purpose from HCMUTE"
+readme = "README.md"
+requires-python = ">=3.7"
+dependencies = [
+    "numpy",
+    "matplotlib"
+]
+authors = [
+    { name = "Dung Cai", email = "dung.cai@hcmute.edu.vn" }
+]
+
+[project.urls]
+Homepage = "https://github.com/RAILAB-HCMUTE/utelearn"
+Documentation = "https://github.com/RAILAB-HCMUTE/utelearn#readme"
+Examples = "https://github.com/RAILAB-HCMUTE/utelearn/tree/main/examples"
+
+# Tự động quét toàn bộ thư mục con (sub-packages) bên trong utelearn
+[tool.setuptools.packages.find]
+include = ["utelearn", "utelearn.*"]
